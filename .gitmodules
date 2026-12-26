@@ -1,0 +1,3 @@
+[submodule "netstack"]
+	path = netstack
+	url = git@github.com:WuTUT/netstack-private.git
