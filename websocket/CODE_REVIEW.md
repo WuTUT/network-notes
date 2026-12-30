@@ -93,21 +93,35 @@ if resp.StatusCode != http.StatusSwitchingProtocols { ... }
 
 ---
 
-## 五、Lab 5（[`lab05_streaming/stream_conn.go`](lab05_streaming/stream_conn.go)、[`reader.go`](lab05_streaming/reader.go) & [`writer.go`](lab05_streaming/writer.go)）
+## 五、Lab 5（流式读写状态机与底层 EOF 语义）
 
-### 1. 首帧/续片状态机未合并与子对象生命周期错位导致结构混乱与漏清理
-- **问题表现**：
-  - `NextReader()` 先用一堆局部变量（`validator`、`readCnt`）校验完首帧，最后才构造 `streamReader`；而 `streamReader.Read()` 又对着结构体字段再写一遍几乎相同的 `ReadLimit` + `UTF-8 Feed/Valid` + 装载逻辑。对象创建时机太晚制造了视觉障眼法，导致同一套校验逻辑复制粘贴、在多处 `return` 分支里手写 9 遍 `hasReader.Store(false)` 且仍有遗漏。
-  - 子对象未维护自身生命周期状态（`sw.closed` / `sr.done`），转而去读/写父对象的全局令牌（`stream.hasWriter` / `stream.hasReader`）：当旧 `w1`/`r1` 结束后又开启新 `w2`/`r2` 时，误操作旧对象会绕过关闭检查（踩 `writebuf == nil` 死循环）或误释放新对象的活跃锁。
-- **修复与抽象心法**：
-  - 提前构造零值对象 `sr := &streamReader{stream: c}`，把“首帧校验”与“续片校验”的 100% 相同部分收拢进 `sr.acceptFrame(frame)`（仅将 Opcode 校验差异留在调用处）；
-  - 为 `streamReader` / `streamWriteCloser` 各自补上 `done` / `closed` 字段，并通过幂等的 `sr.finish()` 与 `NextReader` 的 `succeeded` defer 兜底，确保父对象令牌只在“活跃→结束”的唯一跃迁时归还；
-  - 将连接骨架、出站流、入站流拆分为 `stream_conn.go` / `writer.go` / `reader.go` 三个单向依赖文件。
+### 1. 状态机未合并：对象创建太晚导致的“视觉障眼法”
 
-### 2. 读路径边界 Bug 与底层 TCP `io.EOF` 语义混淆
-- **空消息与 EOF 后再读跨界错吞**：`for len(sr.readbuf) == 0` 未先检查 `sr.fin` 与 `sr.done`，当收到空消息 `[FIN=1, len=0]` 或读完 `EOF` 后再次调 `Read()` 时，会直接调 `nextDataFrame()` 把下一条消息吞进来。
-- **分片中途断链被吞成正常 `io.EOF`（底层 TCP `io.EOF` 机制）**：
-  - 在 Unix/Linux“一切皆文件”约定下，TCP Socket 与普通文件一样：当对端调用 `Close()` 发送 TCP `FIN` 且本端把内核接收缓冲区读空后，下一次 `read()` 返回 `0`，Go `net.Conn.Read()` 将其翻译为 `0, io.EOF`（只有对端发 `RST` 才返回 `ECONNRESET`，本端关闭才返回 `net.ErrClosed`）。
-  - 当对端发完 `FIN=0` 的首片就直接关闭 TCP 连接时，`Framer.ReadFrame()` 在两帧边界上读帧头第 1 字节遇到的是 `io.EOF`（而非单帧内截断的 `io.ErrUnexpectedEOF`）。
-  - 在 Go `io.Reader` 契约里，返回 `io.EOF` 代表“当前消息已完整正常结束”（`io.ReadAll` 会返回 `err == nil`）。因此在 `streamReader.Read` 尚未等到 `sr.fin == true` 时遇到底层 `io.EOF`，**必须将其升级为 `io.ErrUnexpectedEOF`**；遇到 `*lab03_conn.CloseError` 也应直接透传，不得改写为 `io.EOF`。
-  - **不变量**：`streamReader.Read` 只有在 `sr.fin == true && len(sr.readbuf) == 0` 时才能返回 `io.EOF`。
+写“初始化第 1 步 + 循环后续 N 步”的流式状态机时，最容易踩的坑是**按时间顺序写代码**：
+- 初始化阶段先用一堆局部变量把第 1 帧校验完，最后才 `new` 出状态对象；
+- 后续阶段直接修改已存在对象的字段。
+
+因为一边是局部变量、一边是结构体字段，视觉上长得不一样，大脑很难发现它们干的是同一件事——结果就是**校验逻辑复制粘贴、清理代码散落在每个 `return` 分支里、改一漏一**。
+
+**通用解法（类似链表的 Dummy Head）**：
+1. **先把零值空壳对象造出来**：让“第 1 步”退化成“从零值开始的第 0→1 次状态推进”，首步和后续步骤瞬间同构，公共校验与状态更新自然合并成一个单一推进方法。
+2. **子对象自己管自己的生命周期**：不要借用父对象的全局并发标记来判断自己是否已结束（否则新旧子对象交替时会互相误杀）；子对象维护自己的结束标记，只在“活跃 → 结束”的那唯一一次跃迁里归还父对象令牌。
+
+---
+
+### 2. 底层 `net.Conn` 的 `io.EOF` 语义与应用层消息截断
+
+在 Unix/Linux **“一切皆文件”** 的设计下，TCP Socket 和普通文件的 `read()` 约定完全一致：
+
+| 底层发生了什么 | `net.Conn.Read` 返回什么 |
+| :--- | :--- |
+| 对端正常关闭（发送 **TCP `FIN`**），且本端内核接收缓冲区已读空 | **`0, io.EOF`**（与文件读到末尾完全一致） |
+| 对端强制重置（发送 **TCP `RST`**） | **`ECONNRESET`**（`connection reset by peer`） |
+| 本端自己关闭连接，另一协程仍在读 | **`net.ErrClosed`** |
+| 触发读超时 | **`os.ErrDeadlineExceeded`** |
+
+**核心陷阱**：TCP 只是一条无边界字节流，它只知道“对端发 `FIN` 了，后面再也没有字节了”，**根本不知道应用层的一条多片消息有没有发完**。
+
+- 在 Go 的 `io.Reader` 契约里，返回 `io.EOF` 代表**“当前消息已完整、正常地读到结尾”**（`io.ReadAll` 收到 `io.EOF` 会返回 `err == nil`）。
+- 如果对端发完非尾片后直接关闭 TCP 连接，底层在帧边界上返回的是 `io.EOF`。协议层绝不能把它原样透传成 `io.EOF` 欺骗上层，而必须根据“尚未收到消息结束标记”的事实，**主动升级为 `io.ErrUnexpectedEOF`**。
+- **核心不变量**：流式 Reader **只有**在确认收到消息结束标记且缓冲已读空时，才能返回 `io.EOF`；其他任何中途断流或对端关闭错误，都必须作为非正常错误向上传递。
