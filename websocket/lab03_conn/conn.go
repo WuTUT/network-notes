@@ -21,6 +21,9 @@ type Conn struct {
 	frameLock    sync.Mutex
 	writeMsgLock sync.Mutex
 	readMsgLock  sync.Mutex
+	pongMu       sync.RWMutex
+	onPong       func([]byte)
+	readLimit    atomic.Int64
 	connClosed   atomic.Bool
 }
 
@@ -42,11 +45,14 @@ func NewConn(rwc io.ReadWriteCloser, cfg ConnConfig) (*Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Conn{
+	c := &Conn{
 		rwc:    rwc,
 		cfg:    cfg,
 		framer: framer,
-	}, nil
+		onPong: cfg.OnPong,
+	}
+	c.readLimit.Store(cfg.ReadLimit)
+	return c, nil
 }
 
 type readState uint8
@@ -57,29 +63,38 @@ const (
 	readStateBinaryFragment
 )
 
+func isFramingProtocolError(err error) bool {
+	return errors.Is(err, lab01_framing.ErrReservedBits) ||
+		errors.Is(err, lab01_framing.ErrUnknownOpcode) ||
+		errors.Is(err, lab01_framing.ErrFragmentedControl) ||
+		errors.Is(err, lab01_framing.ErrControlPayloadTooLarge) ||
+		errors.Is(err, lab01_framing.ErrMaskViolation) ||
+		errors.Is(err, lab01_framing.ErrInvalidPayloadLen)
+}
+
 func (c *Conn) handleControlMessage(frame *lab01_framing.Frame) error {
 	switch frame.Opcode {
 	case lab01_framing.OpClose:
 		var closeError error
 		if len(frame.Payload) == 0 {
-			closeError = &CloseError{CloseNormalClosure, ""}
-			c.Close(CloseNormalClosure, "")
+			closeError = &CloseError{Code: CloseNoStatusReceived}
+			_ = c.Close(CloseNormalClosure, "")
 		} else if len(frame.Payload) == 1 {
 			closeError = ErrProtocol
-			c.Close(CloseProtocolError, "close frame payload 1")
+			_ = c.Close(CloseProtocolError, "close frame payload 1")
 		} else {
 			closeCode := CloseCode(binary.BigEndian.Uint16(frame.Payload[:2]))
 			if !IsValidWireCloseCode(closeCode) {
 				closeError = ErrProtocol
-				c.Close(CloseProtocolError, "close frame invalid wire code")
+				_ = c.Close(CloseProtocolError, "close frame invalid wire code")
 			} else {
 				closeReason := frame.Payload[2:]
 				if !utf8.Valid(closeReason) {
 					closeError = ErrInvalidUTF8
-					c.Close(CloseInvalidPayload, "close frame invalid text utf8")
+					_ = c.Close(CloseInvalidPayload, "close frame invalid text utf8")
 				} else {
-					closeError = &CloseError{closeCode, string(closeReason)}
-					c.Close(closeCode, "")
+					closeError = &CloseError{Code: closeCode, Reason: string(closeReason)}
+					_ = c.Close(closeCode, "")
 				}
 			}
 		}
@@ -87,12 +102,14 @@ func (c *Conn) handleControlMessage(frame *lab01_framing.Frame) error {
 	case lab01_framing.OpPing:
 		if c.cfg.OnPing != nil {
 			return c.cfg.OnPing(frame.Payload)
-		} else {
-			return c.Pong(frame.Payload)
 		}
+		return c.Pong(frame.Payload)
 	case lab01_framing.OpPong:
-		if c.cfg.OnPong != nil {
-			c.cfg.OnPong(frame.Payload)
+		c.pongMu.RLock()
+		fn := c.onPong
+		c.pongMu.RUnlock()
+		if fn != nil {
+			fn(frame.Payload)
 		}
 		return nil
 	default:
@@ -103,19 +120,11 @@ func (c *Conn) handleControlMessage(frame *lab01_framing.Frame) error {
 func checkStateWithOpcode(state readState, code lab01_framing.Opcode) bool {
 	switch state {
 	case readStateIdle:
-		if code != lab01_framing.OpText && code != lab01_framing.OpBinary {
-			return false
-		}
-	case readStateTextFragment:
-		if code != lab01_framing.OpContinuation {
-			return false
-		}
-	case readStateBinaryFragment:
-		if code != lab01_framing.OpContinuation {
-			return false
-		}
+		return code == lab01_framing.OpText || code == lab01_framing.OpBinary
+	case readStateTextFragment, readStateBinaryFragment:
+		return code == lab01_framing.OpContinuation
 	}
-	return true
+	return false
 }
 
 // ReadMessage 读取一条完整的文本或二进制消息，透明处理分片重组、控制帧插队与协议违规关闭。
@@ -132,69 +141,61 @@ readloop:
 	for {
 		frame, err := c.framer.ReadFrame()
 		if err != nil {
-			if err == lab01_framing.ErrFrameTooLarge {
-				err = ErrMessageTooBig
-				c.Close(CloseMessageTooBig, "frame too large")
-			} else {
-				err = ErrProtocol
-				c.Close(CloseProtocolError, "")
+			if errors.Is(err, lab01_framing.ErrFrameTooLarge) {
+				_ = c.Close(CloseMessageTooBig, "frame too large")
+				return 0, nil, ErrMessageTooBig
 			}
-			return resultOp, nil, err
+			if isFramingProtocolError(err) {
+				_ = c.Close(CloseProtocolError, "")
+				return 0, nil, ErrProtocol
+			}
+			return 0, nil, err
 		}
 		if frame.Opcode.IsControl() {
-			err = c.handleControlMessage(&frame)
-			if err != nil {
-				return frame.Opcode, nil, err
+			if err := c.handleControlMessage(&frame); err != nil {
+				return 0, nil, err
+			}
+			continue
+		}
+
+		if !checkStateWithOpcode(state, frame.Opcode) {
+			_ = c.Close(CloseProtocolError, "fragment read invalid")
+			return 0, nil, ErrProtocol
+		}
+
+		limit := c.readLimit.Load()
+		if state == readStateIdle {
+			if int64(len(frame.Payload)) > limit {
+				_ = c.Close(CloseMessageTooBig, "msg exceed limit")
+				return 0, nil, ErrMessageTooBig
+			}
+			resultOp = frame.Opcode
+			tempPayload = frame.Payload
+			if frame.FIN {
+				break readloop
+			}
+			if frame.Opcode == lab01_framing.OpText {
+				state = readStateTextFragment
+			} else {
+				state = readStateBinaryFragment
 			}
 		} else {
-			if !checkStateWithOpcode(state, frame.Opcode) {
-				c.Close(CloseProtocolError, "fragment read invalid")
-				return resultOp, nil, ErrProtocol
+			if int64(len(tempPayload))+int64(len(frame.Payload)) > limit {
+				_ = c.Close(CloseMessageTooBig, "msg exceed limit")
+				return 0, nil, ErrMessageTooBig
 			}
-			if state == readStateIdle {
-				if frame.Opcode == lab01_framing.OpText {
-					if frame.FIN {
-						resultOp = frame.Opcode
-						tempPayload = frame.Payload
-						break readloop
-					} else {
-						state = readStateTextFragment
-						resultOp = lab01_framing.OpText
-						tempPayload = frame.Payload
-					}
-				} else if frame.Opcode == lab01_framing.OpBinary {
-					if frame.FIN {
-						resultOp = frame.Opcode
-						tempPayload = frame.Payload
-						break readloop
-					} else {
-						state = readStateBinaryFragment
-						resultOp = lab01_framing.OpBinary
-						tempPayload = frame.Payload
-					}
-				}
-			} else if state == readStateTextFragment || state == readStateBinaryFragment {
-				if len(tempPayload)+len(frame.Payload) > int(c.cfg.ReadLimit) {
-					c.Close(CloseMessageTooBig, "msg exceed limit")
-					return resultOp, nil, ErrMessageTooBig
-				}
-				tempPayload = append(tempPayload, frame.Payload...)
-				if frame.FIN {
-					break readloop
-				}
+			tempPayload = append(tempPayload, frame.Payload...)
+			if frame.FIN {
+				break readloop
 			}
 		}
 	}
 
-	if resultOp == lab01_framing.OpText {
-		if !utf8.Valid(tempPayload) {
-			c.Close(CloseInvalidPayload, "text invalid utf8")
-			return resultOp, nil, ErrInvalidUTF8
-		}
-		return resultOp, tempPayload, nil
-	} else {
-		return resultOp, tempPayload, nil
+	if resultOp == lab01_framing.OpText && !utf8.Valid(tempPayload) {
+		_ = c.Close(CloseInvalidPayload, "text invalid utf8")
+		return 0, nil, ErrInvalidUTF8
 	}
+	return resultOp, tempPayload, nil
 }
 
 func (c *Conn) safeWriteFrame(FIN bool, op lab01_framing.Opcode, payload []byte) error {
@@ -203,6 +204,9 @@ func (c *Conn) safeWriteFrame(FIN bool, op lab01_framing.Opcode, payload []byte)
 	}
 	c.frameLock.Lock()
 	defer c.frameLock.Unlock()
+	if c.connClosed.Load() {
+		return ErrConnClosed
+	}
 	return c.framer.WriteFrame(lab01_framing.Frame{
 		FIN:     FIN,
 		Opcode:  op,
@@ -225,13 +229,13 @@ func (c *Conn) WriteFragmented(op lab01_framing.Opcode, payload []byte, fragment
 	if op != lab01_framing.OpText && op != lab01_framing.OpBinary {
 		return ErrInvalidMessageType
 	}
-	if fragmentSize <= 0 || len(payload) < fragmentSize {
+	if fragmentSize <= 0 || len(payload) <= fragmentSize {
 		return c.WriteMessage(op, payload)
 	}
 
 	c.writeMsgLock.Lock()
 	defer c.writeMsgLock.Unlock()
-	if err := c.safeWriteFrame(false, op, payload[0:fragmentSize]); err != nil {
+	if err := c.safeWriteFrame(false, op, payload[:fragmentSize]); err != nil {
 		return err
 	}
 	writeLen := fragmentSize
@@ -258,10 +262,13 @@ func (c *Conn) Close(code CloseCode, reason string) error {
 	if !c.connClosed.CompareAndSwap(false, true) {
 		return nil
 	}
+	if !IsValidWireCloseCode(code) {
+		code = CloseNormalClosure
+	}
 	var err error
 	if c.frameLock.TryLock() {
 		if netconn, ok := c.rwc.(net.Conn); ok {
-			netconn.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+			_ = netconn.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
 		}
 		err = c.framer.WriteFrame(lab01_framing.Frame{
 			FIN:     true,
@@ -270,18 +277,20 @@ func (c *Conn) Close(code CloseCode, reason string) error {
 		})
 		c.frameLock.Unlock()
 	}
-	c.rwc.Close()
+	_ = c.rwc.Close()
 	return err
 }
 
 // SetReadLimit 动态调整单条重组消息的最大字节数上限。
 func (c *Conn) SetReadLimit(limit int64) {
 	if limit > 0 {
-		c.cfg.ReadLimit = limit
+		c.readLimit.Store(limit)
 	}
 }
 
 // SetPongHandler 注册收到 Pong 控制帧时的回调函数。
 func (c *Conn) SetPongHandler(fn func(payload []byte)) {
-	c.cfg.OnPong = fn
+	c.pongMu.Lock()
+	c.onPong = fn
+	c.pongMu.Unlock()
 }

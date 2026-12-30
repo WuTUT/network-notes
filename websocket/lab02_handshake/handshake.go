@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -24,49 +23,20 @@ func ComputeAcceptKey(challengeKey string) string {
 }
 
 type wrappedConn struct {
-	conn net.Conn
-	br   *bufio.Reader
+	net.Conn
+	br *bufio.Reader
 }
 
-func (w *wrappedConn) Read(b []byte) (n int, err error) {
+func (w *wrappedConn) Read(b []byte) (int, error) {
 	if w.br.Buffered() > 0 {
 		return w.br.Read(b)
 	}
-	return w.conn.Read(b)
-}
-
-func (w *wrappedConn) Write(b []byte) (n int, err error) {
-	return w.conn.Write(b)
-}
-
-func (w *wrappedConn) Close() error {
-	return w.conn.Close()
-}
-
-func (w *wrappedConn) LocalAddr() net.Addr {
-	return w.conn.LocalAddr()
-}
-
-func (w *wrappedConn) RemoteAddr() net.Addr {
-	return w.conn.RemoteAddr()
-}
-
-func (w *wrappedConn) SetDeadline(t time.Time) error {
-	return w.conn.SetDeadline(t)
-}
-
-func (w *wrappedConn) SetReadDeadline(t time.Time) error {
-	return w.conn.SetReadDeadline(t)
-}
-
-func (w *wrappedConn) SetWriteDeadline(t time.Time) error {
-	return w.conn.SetWriteDeadline(t)
+	return w.Conn.Read(b)
 }
 
 // Upgrade 校验 HTTP/1.1 Upgrade 请求，执行安全检查与子协议协商，
 // 接管底层 TCP 连接并返回包含预读缓冲的无损连接。
 func (u *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request) (*HandshakeResult, error) {
-
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return nil, ErrBadHandshake
@@ -81,13 +51,12 @@ func (u *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request) (*HandshakeRe
 		if rawOrigin == "" {
 			return true
 		}
-		origin, _ := url.Parse(rawOrigin)
-		if !strings.EqualFold(origin.Host, r.Host) {
+		origin, err := url.Parse(rawOrigin)
+		if err != nil {
 			return false
 		}
-		return true
+		return strings.EqualFold(origin.Host, r.Host)
 	}
-
 	if u.CheckOrigin != nil {
 		checkFn = u.CheckOrigin
 	}
@@ -97,10 +66,11 @@ func (u *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request) (*HandshakeRe
 	}
 
 	if !HasHeaderToken(r.Header, "Connection", "Upgrade") || !HasHeaderToken(r.Header, "Upgrade", "websocket") {
+		w.WriteHeader(http.StatusBadRequest)
 		return nil, ErrBadHandshake
 	}
 
-	if r.Header.Get("Sec-WebSocket-Version") != "13" {
+	if r.Header.Get("Sec-WebSocket-Version") != WebSocketVersion {
 		w.Header().Set("Sec-WebSocket-Version", WebSocketVersion)
 		w.WriteHeader(http.StatusUpgradeRequired)
 		return nil, ErrUnsupportedVersion
@@ -112,18 +82,15 @@ func (u *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request) (*HandshakeRe
 		w.WriteHeader(http.StatusBadRequest)
 		return nil, ErrBadHandshake
 	}
-	w.Header().Set("Sec-WebSocket-Accept", ComputeAcceptKey(string(wsKey)))
 
 	result := &HandshakeResult{}
 	clientProtocols := r.Header.Get("Sec-WebSocket-Protocol")
-
 	if clientProtocols != "" {
 	outer:
 		for cp := range strings.SplitSeq(clientProtocols, ",") {
-			trimed := strings.TrimSpace(cp)
+			trimmed := strings.TrimSpace(cp)
 			for _, sp := range u.Subprotocols {
-				if sp == trimed {
-					w.Header().Set("Sec-WebSocket-Protocol", sp)
+				if sp == trimmed {
 					result.Subprotocol = sp
 					break outer
 				}
@@ -131,11 +98,6 @@ func (u *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request) (*HandshakeRe
 		}
 	}
 
-	w.Header().Set("Upgrade", "websocket")
-	w.Header().Set("Connection", "Upgrade")
-	w.Header().Set("Sec-WebSocket-Version", WebSocketVersion)
-
-	w.WriteHeader(http.StatusSwitchingProtocols)
 	hij, ok := w.(http.Hijacker)
 	if !ok {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -147,26 +109,83 @@ func (u *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request) (*HandshakeRe
 		return nil, ErrHijackNotSupported
 	}
 
-	rw.Flush()
-	result.Conn = &wrappedConn{conn, rw.Reader}
+	var resp strings.Builder
+	resp.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
+	resp.WriteString("Upgrade: websocket\r\n")
+	resp.WriteString("Connection: Upgrade\r\n")
+	resp.WriteString("Sec-WebSocket-Accept: ")
+	resp.WriteString(ComputeAcceptKey(wsKey))
+	resp.WriteString("\r\n")
+	if result.Subprotocol != "" {
+		resp.WriteString("Sec-WebSocket-Protocol: ")
+		resp.WriteString(result.Subprotocol)
+		resp.WriteString("\r\n")
+	}
+	resp.WriteString("\r\n")
+
+	if _, err := rw.WriteString(resp.String()); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := rw.Flush(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	result.Conn = &wrappedConn{Conn: conn, br: rw.Reader}
 	return result, nil
 }
 
 // Dial 向目标 ws:// URL 发起 HTTP/1.1 Upgrade 握手并严格校验服务端 101 响应。
 func (d *Dialer) Dial(ctx context.Context, rawURL string) (*HandshakeResult, error) {
 	u, err := url.Parse(rawURL)
-	if err != nil {
-		return nil, ErrBadHandshake
-	}
-	if u.Scheme != "ws" && u.Scheme != "wss" {
+	if err != nil || (u.Scheme != "ws" && u.Scheme != "wss") || u.Host == "" {
 		return nil, ErrBadHandshake
 	}
 
+	host := u.Host
+	if u.Port() == "" {
+		if u.Scheme == "wss" {
+			host = net.JoinHostPort(u.Hostname(), "443")
+		} else {
+			host = net.JoinHostPort(u.Hostname(), "80")
+		}
+	}
+
 	dialer := &net.Dialer{Timeout: d.HandshakeTimeout}
-	conn, err := dialer.DialContext(ctx, "tcp", u.Host)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	conn, err := dialer.DialContext(ctx, "tcp", host)
 	if err != nil {
 		return nil, err
+	}
+
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_ = conn.Close()
+		}
+	}()
+
+	if d.HandshakeTimeout > 0 {
+		_ = conn.SetDeadline(time.Now().Add(d.HandshakeTimeout))
+	}
+
+	reqURL := *u
+	if reqURL.Scheme == "wss" {
+		reqURL.Scheme = "https"
+	} else {
+		reqURL.Scheme = "http"
+	}
+	if reqURL.Path == "" {
+		reqURL.Path = "/"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL.String(), nil)
+	if err != nil {
+		return nil, ErrBadHandshake
+	}
+	for k, vals := range d.Header {
+		for _, v := range vals {
+			req.Header.Add(k, v)
+		}
 	}
 
 	nonce := [16]byte{}
@@ -174,51 +193,58 @@ func (d *Dialer) Dial(ctx context.Context, rawURL string) (*HandshakeResult, err
 	if nonceSource == nil {
 		nonceSource = rand.Reader
 	}
-	_, err = nonceSource.Read(nonce[:])
-	if err != nil {
+	if _, err := io.ReadFull(nonceSource, nonce[:]); err != nil {
 		return nil, err
 	}
-	encodeOnce := base64.StdEncoding.EncodeToString(nonce[:])
+	encodedKey := base64.StdEncoding.EncodeToString(nonce[:])
 
 	req.Header.Set("Upgrade", "websocket")
 	req.Header.Set("Connection", "Upgrade")
-	req.Header.Set("Sec-WebSocket-Key", encodeOnce)
+	req.Header.Set("Sec-WebSocket-Key", encodedKey)
 	req.Header.Set("Sec-WebSocket-Version", WebSocketVersion)
-	req.Header.Set("Sec-WebSocket-Protocol", strings.Join(d.Subprotocols, ","))
+	if len(d.Subprotocols) > 0 {
+		req.Header.Set("Sec-WebSocket-Protocol", strings.Join(d.Subprotocols, ", "))
+	}
 
-	err = req.Write(conn)
+	if err := req.Write(conn); err != nil {
+		return nil, ErrBadHandshake
+	}
+
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, req)
 	if err != nil {
 		return nil, ErrBadHandshake
 	}
-	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, req)
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		body, _ := io.ReadAll(resp.Body)
-		fmt.Printf("详细原因: %s\n", body)
 		return nil, ErrBadHandshake
 	}
-
-	if ComputeAcceptKey(encodeOnce) != resp.Header.Get("Sec-WebSocket-Accept") {
+	if !HasHeaderToken(resp.Header, "Upgrade", "websocket") || !HasHeaderToken(resp.Header, "Connection", "Upgrade") {
+		return nil, ErrBadHandshake
+	}
+	if ComputeAcceptKey(encodedKey) != resp.Header.Get("Sec-WebSocket-Accept") {
 		return nil, ErrBadHandshake
 	}
 
 	result := &HandshakeResult{}
-
-	if len(d.Subprotocols) != 0 {
-		match_proto := false
-		srv_protol := strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Protocol"))
-		for _, cl_proto := range d.Subprotocols {
-			if cl_proto == srv_protol {
-				result.Subprotocol = cl_proto
-				match_proto = true
+	srvProto := strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Protocol"))
+	if srvProto != "" {
+		matched := false
+		for _, cp := range d.Subprotocols {
+			if cp == srvProto {
+				result.Subprotocol = cp
+				matched = true
 				break
 			}
 		}
-		if !match_proto {
+		if !matched {
 			return nil, ErrSubprotocolMismatch
 		}
 	}
 
-	result.Conn = &wrappedConn{conn, br}
+	if d.HandshakeTimeout > 0 {
+		_ = conn.SetDeadline(time.Time{})
+	}
+	succeeded = true
+	result.Conn = &wrappedConn{Conn: conn, br: br}
 	return result, nil
 }

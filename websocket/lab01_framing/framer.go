@@ -3,6 +3,7 @@ package lab01_framing
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 )
@@ -13,7 +14,6 @@ type Framer struct {
 	w        io.Writer
 	cfg      Config
 	writebuf []byte
-	maskbuf  []byte
 }
 
 // NewFramer 创建一个绑定到读写流与角色配置的 Framer。
@@ -28,16 +28,19 @@ func NewFramer(r io.Reader, w io.Writer, cfg Config) (*Framer, error) {
 		cfg.MaskSource = rand.Reader
 	}
 
-	framer := &Framer{r, w, cfg, nil, nil}
+	framer := &Framer{r: r, w: w, cfg: cfg}
 	if w != nil {
 		framer.writebuf = make([]byte, 6+125)
 	}
-	if cfg.Role == RoleServer && r != nil {
-		framer.maskbuf = make([]byte, cfg.MaxPayloadSize)
-	} else if cfg.Role == RoleClient && w != nil {
-		framer.maskbuf = make([]byte, cfg.MaxPayloadSize)
-	}
 	return framer, nil
+}
+
+func readFullMidFrame(r io.Reader, buf []byte) error {
+	_, err := io.ReadFull(r, buf)
+	if errors.Is(err, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 // ReadFrame 从底层字节流读取、校验并解掩码一个完整的 WebSocket 帧。
@@ -71,18 +74,16 @@ func (f *Framer) ReadFrame() (Frame, error) {
 	payloadLen := uint64(payload0)
 	switch payload0 {
 	case 126:
-		_, err := io.ReadFull(f.r, payload1[:2])
-		if err != nil {
-			return frame, io.ErrUnexpectedEOF
+		if err := readFullMidFrame(f.r, payload1[:2]); err != nil {
+			return frame, err
 		}
 		payloadLen = uint64(binary.BigEndian.Uint16(payload1[:2]))
 		if payloadLen <= 125 {
 			return frame, ErrInvalidPayloadLen
 		}
 	case 127:
-		_, err := io.ReadFull(f.r, payload1[:])
-		if err != nil {
-			return frame, io.ErrUnexpectedEOF
+		if err := readFullMidFrame(f.r, payload1[:]); err != nil {
+			return frame, err
 		}
 		payloadLen = uint64(binary.BigEndian.Uint64(payload1[:]))
 		if payloadLen <= 0xFFFF {
@@ -108,16 +109,14 @@ func (f *Framer) ReadFrame() (Frame, error) {
 
 	maskKey := [4]byte{}
 	if isMasked {
-		_, err := io.ReadFull(f.r, maskKey[:])
-		if err != nil {
-			return frame, io.ErrUnexpectedEOF
+		if err := readFullMidFrame(f.r, maskKey[:]); err != nil {
+			return frame, err
 		}
 	}
 	if payloadLen > 0 {
 		payload := make([]byte, payloadLen)
-		_, err = io.ReadFull(f.r, payload[:])
-		if err != nil {
-			return frame, io.ErrUnexpectedEOF
+		if err := readFullMidFrame(f.r, payload); err != nil {
+			return frame, err
 		}
 		if isMasked {
 			MaskBytes(maskKey, payload, payload)
@@ -154,8 +153,7 @@ func (f *Framer) WriteFrame(frame Frame) error {
 	maskKey := [4]byte{}
 	isMasked := f.cfg.Role == RoleClient
 	if isMasked {
-		_, err := f.cfg.MaskSource.Read(maskKey[:])
-		if err != nil {
+		if _, err := io.ReadFull(f.cfg.MaskSource, maskKey[:]); err != nil {
 			return err
 		}
 	}
@@ -173,33 +171,34 @@ func (f *Framer) WriteFrame(frame Frame) error {
 			_, err = f.w.Write(f.writebuf[:2+payloadLen])
 		}
 		return err
-	} else {
-		lenTag := 127
-		payloadByte := 8
-		if payloadLen <= 0xFFFF {
-			lenTag = 126
-			payloadByte = 2
-		}
-
-		hdrLen := HeaderSize(payloadLen, isMasked)
-		hdr := make([]byte, hdrLen)
-		hdr[0] = convertToMSBByte(frame.FIN) | byte(frame.Opcode)
-		hdr[1] = convertToMSBByte(isMasked) | byte(lenTag)
-		if payloadByte == 2 {
-			binary.BigEndian.PutUint16(hdr[2:2+payloadByte], uint16(payloadLen))
-		} else {
-			binary.BigEndian.PutUint64(hdr[2:2+payloadByte], uint64(payloadLen))
-		}
-		written := frame.Payload
-		if isMasked {
-			copy(hdr[2+payloadByte:hdrLen], maskKey[:])
-			MaskBytes(maskKey, f.maskbuf[:payloadLen], frame.Payload)
-			written = f.maskbuf[:payloadLen]
-		}
-		bufs := net.Buffers{hdr[:hdrLen], written}
-		_, err := bufs.WriteTo(f.w)
-		return err
 	}
+
+	lenTag := 127
+	payloadByte := 8
+	if payloadLen <= 0xFFFF {
+		lenTag = 126
+		payloadByte = 2
+	}
+
+	hdrLen := HeaderSize(payloadLen, isMasked)
+	var hdr [14]byte
+	hdr[0] = convertToMSBByte(frame.FIN) | byte(frame.Opcode)
+	hdr[1] = convertToMSBByte(isMasked) | byte(lenTag)
+	if payloadByte == 2 {
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(payloadLen))
+	} else {
+		binary.BigEndian.PutUint64(hdr[2:10], uint64(payloadLen))
+	}
+	written := frame.Payload
+	if isMasked {
+		copy(hdr[2+payloadByte:hdrLen], maskKey[:])
+		masked := make([]byte, payloadLen)
+		MaskBytes(maskKey, masked, frame.Payload)
+		written = masked
+	}
+	bufs := net.Buffers{hdr[:hdrLen], written}
+	_, err := bufs.WriteTo(f.w)
+	return err
 }
 
 func convertToMSBByte(msb bool) (ret byte) {
@@ -211,7 +210,7 @@ func convertToMSBByte(msb bool) (ret byte) {
 
 // MaskBytes 使用 4 字节掩码密钥将 src 异或写入 dst（允许 dst 与 src 指向同一切片实现原地变换）。
 func MaskBytes(key [4]byte, dst, src []byte) {
-	for i := range dst {
-		dst[i] = src[i] ^ (key[i%4])
+	for i := range src {
+		dst[i] = src[i] ^ key[i%4]
 	}
 }

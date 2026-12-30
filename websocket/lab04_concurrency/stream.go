@@ -1,6 +1,7 @@
 package lab04_concurrency
 
 import (
+	"errors"
 	"io"
 
 	"network-labs/websocket/lab01_framing"
@@ -25,32 +26,37 @@ func NewBinaryStream(conn *lab03_conn.Conn) *BinaryStream {
 
 // Read 从 WebSocket 二进制消息流中读取字节到 p，正确处理单条消息大于 len(p) 时的跨次缓冲读取。
 func (s *BinaryStream) Read(p []byte) (int, error) {
-	if len(s.readbuf) == 0 {
-		opcode, readbuf, err := s.conn.ReadMessage()
-		s.readbuf = readbuf
+	for len(s.readbuf) == 0 {
+		opcode, payload, err := s.conn.ReadMessage()
 		if err != nil {
-			return 0, io.EOF
+			var closeErr *lab03_conn.CloseError
+			if errors.Is(err, io.EOF) || errors.As(err, &closeErr) {
+				return 0, io.EOF
+			}
+			return 0, err
 		}
 		if opcode == lab01_framing.OpText {
 			return 0, ErrUnexpectedTextMessage
 		}
+		s.readbuf = payload
 	}
 	n := copy(p, s.readbuf)
 	s.readbuf = s.readbuf[n:]
 	if len(s.readbuf) == 0 {
-		s.readbuf = nil // gc
+		s.readbuf = nil // 释放底层数组引用，便于 GC
 	}
 	return n, nil
 }
 
 // Write 将字节切片 p 作为一条 OpBinary 消息写出。
 func (s *BinaryStream) Write(p []byte) (int, error) {
-	n := len(p)
-	if n == 0 {
-		return n, nil
+	if len(p) == 0 {
+		return 0, nil
 	}
-	err := s.conn.WriteMessage(lab01_framing.OpBinary, p)
-	return n, err
+	if err := s.conn.WriteMessage(lab01_framing.OpBinary, p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 // Close 优雅关闭底层 WebSocket 会话。

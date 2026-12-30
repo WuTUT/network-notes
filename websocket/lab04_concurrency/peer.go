@@ -1,16 +1,16 @@
 package lab04_concurrency
 
 import (
-	"fmt"
-	"network-labs/websocket/lab03_conn"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"network-labs/websocket/lab03_conn"
 )
 
 // Peer 封装生产级全双工 WebSocket 连接：内置独立读写泵、有界发送队列（背压）与心跳探活监控。
 type Peer struct {
-	cfg       *PeerConfig
+	cfg       PeerConfig
 	conn      *lab03_conn.Conn
 	msgQueue  chan Message
 	stopCh    chan struct{}
@@ -29,103 +29,90 @@ func NewPeer(conn *lab03_conn.Conn, cfg PeerConfig) *Peer {
 	if cfg.SendQueueSize <= 0 {
 		cfg.SendQueueSize = DefaultSendQueueSize
 	}
+	if cfg.PingInterval > 0 && cfg.PongTimeout <= 0 {
+		cfg.PongTimeout = cfg.PingInterval * 2
+	}
 
 	peer := &Peer{
-		cfg:      &cfg,
+		cfg:      cfg,
 		conn:     conn,
 		msgQueue: make(chan Message, cfg.SendQueueSize),
 		stopCh:   make(chan struct{}),
 		doneCh:   make(chan struct{}),
 	}
 	if cfg.PingInterval > 0 {
-		if cfg.PongTimeout <= 0 {
-			cfg.PongTimeout = cfg.PingInterval * 2
-		}
 		conn.SetPongHandler(peer.onPong)
 	}
-
 	return peer
 }
 
+func (p *Peer) recordErr(err error) {
+	if err == nil {
+		return
+	}
+	p.errMutex.Lock()
+	if p.fstErr == nil {
+		p.fstErr = err
+	}
+	p.errMutex.Unlock()
+}
+
 func (p *Peer) readPump() {
-	fmt.Printf("read pump start %p\n", p)
 	defer p.wg.Done()
 	for {
 		opcode, msg, err := p.conn.ReadMessage()
-		if err == nil {
+		if err != nil {
+			p.recordErr(err)
+			p.stopAll()
+			return
+		}
+		if p.cfg.OnMessage != nil {
 			p.cfg.OnMessage(Message{
 				Opcode:  opcode,
 				Payload: msg,
 			})
-		} else {
-			p.errMutex.Lock()
-			if p.fstErr == nil {
-				p.fstErr = err
-			}
-			p.errMutex.Unlock()
-			p.stopAll()
-			fmt.Printf("read pump %p return %v\n", p, err)
-			return
 		}
 	}
 }
 
 func (p *Peer) writePump() {
-	fmt.Printf("write pump %p start\n", p)
 	defer p.wg.Done()
 	for {
 		select {
 		case msg := <-p.msgQueue:
-			err := p.conn.WriteMessage(msg.Opcode, msg.Payload)
-			if err != nil {
-				p.errMutex.Lock()
-				if p.fstErr == nil {
-					p.fstErr = err
-				}
-				p.errMutex.Unlock()
+			if err := p.conn.WriteMessage(msg.Opcode, msg.Payload); err != nil {
+				p.recordErr(err)
 				p.stopAll()
-				fmt.Printf("write pump %p return %v\n", p, err)
 				return
 			}
 		case <-p.stopCh:
-			fmt.Printf("write pump %p return by stopCh\n", p)
 			return
 		}
 	}
 }
 
-func (p *Peer) onPong(payload []byte) {
+func (p *Peer) onPong(_ []byte) {
 	p.lastPong.Store(time.Now().UnixNano())
-	// fmt.Printf("heartbeat %p pong at %v\n", p, p.lastPong)
 }
 
 func (p *Peer) heartbeat() {
-	// fmt.Printf("heartbeat %p start inter %v\n", p, p.cfg.PingInterval)
 	defer p.wg.Done()
 
 	ticker := time.NewTicker(p.cfg.PingInterval)
 	defer ticker.Stop()
 	p.lastPong.Store(time.Now().UnixNano())
+
 	for {
 		select {
 		case t := <-ticker.C:
-			// fmt.Printf("heartbeat %p ping at %v\n", p, t)
 			if t.Sub(time.Unix(0, p.lastPong.Load())) >= p.cfg.PongTimeout {
-
-				p.errMutex.Lock()
-				if p.fstErr == nil {
-					p.fstErr = ErrHeartbeatTimeout
-				}
-				p.errMutex.Unlock()
-				// fmt.Printf("hearbeat %p return by dur %v >= timeout %v\n", p, t.Sub(p.lastPong), p.cfg.PongTimeout)
-				p.Close(lab03_conn.CloseNormalClosure, "heartbeat timeout")
+				p.recordErr(ErrHeartbeatTimeout)
+				_ = p.Close(lab03_conn.CloseGoingAway, "heartbeat timeout")
 				return
 			}
-			p.conn.Ping(nil)
+			_ = p.conn.Ping(nil)
 		case <-p.stopCh:
-			fmt.Printf("hearbeat %p return by stopCh\n", p)
 			return
-
 		}
 	}
 }
@@ -150,10 +137,11 @@ func (p *Peer) Send(msg Message) error {
 	case <-p.stopCh:
 		return ErrPeerClosed
 	default:
-
 	}
 
 	select {
+	case <-p.stopCh:
+		return ErrPeerClosed
 	case p.msgQueue <- msg:
 		return nil
 	default:
@@ -166,21 +154,21 @@ func (p *Peer) stopAll() {
 		close(p.stopCh)
 		go func() {
 			p.wg.Wait()
+			if p.cfg.OnClose != nil {
+				p.cfg.OnClose(p.Err())
+			}
 			close(p.doneCh)
 		}()
 	})
-
 }
 
 // Close 幂等触发优雅关闭，并通知所有内部协程安全退出。
 func (p *Peer) Close(code lab03_conn.CloseCode, reason string) error {
 	var err error
-	p.closeOnce.Do(
-		func() {
-			p.stopAll()
-			fmt.Printf("graceful closed %p\n", p)
-			err = p.conn.Close(code, reason)
-		})
+	p.closeOnce.Do(func() {
+		p.stopAll()
+		err = p.conn.Close(code, reason)
+	})
 	return err
 }
 
