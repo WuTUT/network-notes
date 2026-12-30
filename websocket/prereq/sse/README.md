@@ -152,7 +152,7 @@ data: {"stop_cause":"stop"}\n\n  <-- 业务层收到 done，客户端正常关�
 - **③ 怎么操作**：在仓库根目录运行：
 
 ```bash
-go test -race -v ./websocket/sse/...
+go test -race -v ./websocket/prereq/sse/...
 ```
 
 - **④ 你应该看到什么 & 怎么看懂输出**：

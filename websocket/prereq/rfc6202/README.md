@@ -79,7 +79,8 @@ Client                         Server
 | **`Transfer-Encoding: chunked`** | Section 3.1 | HTTP/1.1 分块传输编码：服务端事先不知道响应体总长度（不发 `Content-Length`），而是把数据拆成一块块 `<十六进制长度>\r\n<数据>\r\n` 陆续发送，最后用 `0\r\n\r\n` 表示结束。 |
 | **`http.Flusher`** | Go 标准库 | Go `net/http` 的接口：调用 `flusher.Flush()` 会把内存缓冲里的数据**立刻强行写进底层 TCP Socket**，而不是等缓冲区攒满或函数返回。 |
 | **Proxy Buffering（代理缓冲）** | Section 3.2 & 5.3 | 中间代理（企业防火墙、安全网关、默认配置的 Nginx）会先攒齐整个 HTTP 响应体再转发，这是 **HTTP Streaming 的头号杀手**。 |
-| **HTTP Pipelining（管线化）** | Section 5.2 | 在同一条 TCP 连接上不等上一个 HTTP 响应回来就连续发多个请求；RFC 6202 明确警告**不要在长轮询上用它**（极易导致队头卡死）。 |
+| **HTTP Pipelining（管线化）** | Section 5.2 | 在同一条 TCP 连接上不等上一个 HTTP 响应回来就连续发多个请求；但 HTTP/1.1 要求服务端**严格按请求到达顺序**返回响应，RFC 6202 明确警告**不要在长轮询上用它**。 |
+| **HOL Blocking（队头阻塞）** | Section 5.2 | Head-of-Line Blocking：队首的请求迟迟不返回（例如挂起 30 秒的 `GET /poll`），导致排在后面的所有请求明明服务端已经处理完，却只能干等着它先结束才能往回传。 |
 | **Bayeux / BOSH / SSE** | Section 4 | RFC 6202 点名介绍的三种经典双向/流式 HTTP 协议：Bayeux（CometD 用）、BOSH（XMPP 聊天用）、SSE（W3C 浏览器原生标准，至今广泛用于大模型流式输出）。 |
 
 ---
@@ -143,10 +144,40 @@ data: chunk-3\n\n\r\n
 \r\n
 ```
 
+> **为什么代码里没看到 `f\r\n` 和 `0\r\n\r\n`？**
+> 你翻开 [streaming.go](streaming.go) 会发现代码里只写了 `fmt.Fprintf(w, "data: %s\n\n", msg)` 和 `flusher.Flush()`，并没有手写 `f\r\n`；客户端 `ReadStreamClient` 里也没做解析 `f\r\n` 的逻辑。
+>
+> 这是因为 **Chunked 帧头/帧尾是由 Go 标准库 `net/http` 在底层 TCP 线上自动加/脱的**：
+> - **服务端发送时**：只要你**不设置 `Content-Length`**，Go 的 `net/http` 在你调用 `flusher.Flush()` 时，会自动算出这段数据的长度（`"data: chunk-1\n\n"` 正好 15 字节 = `0xf`），然后在前面包上 `f\r\n`、后面包上 `\r\n` 发到网线上；等 `ServeHTTP` 函数返回时，它再自动补发终止块 `0\r\n\r\n`。
+> - **客户端接收时**：Go 的 `http.Client` 在把数据交给 `resp.Body` 之前，会自动把 `f\r\n` 和 `\r\n` 剥掉，所以 `bufio.Scanner` 读到的只是干净的 `data: chunk-1\n\n`。
+> - 如果你想亲眼看到线上的原始字节 `f\r\n`，不能用 `http.Client` 读，而是要用 `net.Dial` 直接读 TCP 字节流（或使用 `curl --raw` / Wireshark 抓包）。
+
 > **核心顿悟：为什么 Go 代码里一定要写 `flusher.Flush()`？**
 > Go 的 `net/http` 默认会在内存里攒满约 4KB 数据才发一次系统调用写进 TCP Socket。如果不调 `flusher.Flush()`，你 `fmt.Fprintf(w, "data: chunk-1\n\n")` 写了 15 字节后，它只会静静躺在服务器内存里，客户端永远收不到！
 
-### 4.2 RFC 6202 Section 3.2 总结的 4 大致命痛点
+### 4.2 服务端代码怎么运作？—— 多客户端「连上即收」的广播模型
+
+[streaming.go](streaming.go) 里的 `StreamingBroker` 模拟的是一个**实时广播大厅**：服务端通过 `clients map[chan string]struct{}` 维护所有**当前在线**的客户端。每个客户端连上来时间不同，收到的消息范围也不同：
+
+```text
+时间轴        t=0ms        t=30ms       t=80ms       t=130ms      t=180ms
+服务端广播                  msg-1        msg-2        msg-3        CloseAll()
+                            │            │            │            │
+Client A   ── 连上(chA) ────┼── 收到 ────┼── 收到 ────┼── 收到 ────┼── 连接关闭
+                            │            │            │            │
+Client B                  (未连接) ─── 连上(chB) ── 收到 ────┼── 收到 ────┼── 连接关闭
+                                                      ▲
+                                             错过 msg-1（不补发！）
+                                                                   │
+Client C   ── 连上(chC) ────┼── 收到 ──── 主动断开(defer 清理 chC)
+```
+
+这里有三个很容易忽略的关键行为：
+1. **每条连接各有一个专属通道 `ch`**：`ServeHTTP` 每次收到新的 `GET /stream`，都会单独 `make(chan string, 16)` 并登记进 `s.clients`；`Publish()` 会遍历当前所有在线客户端的 `ch` 逐一投递。
+2. **「连上才收，断开即停，默认不补历史」**：`StreamingBroker` 没有保存历史消息队列——晚连上的 Client B 不会补收到连上之前的 `msg-1`，它只会从连上的那一刻开始持续收到后续消息（生产环境如 SSE 需要靠 `Last-Event-ID` + 历史缓存来实现断线补发）。
+3. **与 `LongPollBroker` 的对比**：[long_polling.go](long_polling.go) 维护了带 `Seq` 序号的历史队列（专门用来扛「空窗期」），所以后发请求的客户端可以凭 `?after=lastSeq` 补齐之前错过的消息；而当前版本的 `StreamingBroker` 演示的是纯粹的**实时流式广播**。
+
+### 4.3 RFC 6202 Section 3.2 总结的 4 大致命痛点
 
 HTTP Streaming 看起来比 Long Polling 优雅得多，为什么当年没能一统天下，反而被 RFC 6202 重点警告？
 
@@ -170,13 +201,107 @@ HTTP Streaming 看起来比 Long Polling 优雅得多，为什么当年没能一
 - **4.3 Server-Sent Events（SSE）**：W3C 标准化的 **HTTP Streaming** 协议（`text/event-stream`），自带自动重连与 `Last-Event-ID` 断点续传。**今天 ChatGPT / Gemini 等大模型的流式打字机输出，底层用的正是它！**
 
 ### 5.2 Section 5：RFC 6202 写给所有工程师的 5 条 HTTP 最佳实践
-1. **连接数限制（Section 5.1）**：HTTP/1.1 规范早期限制浏览器对同一域名最多只开 **2 条**（现代浏览器放宽到 **6 条**）并发 TCP 连接。由于双向 HTTP 的下行连接永远占着 1 条，如果用户同时开 6 个标签页，整个网站的所有普通图片/API 请求都会被彻底卡死！（*解法*：用不同子域名分片、SharedWorker 共享连接，或直接升级 HTTP/2 / WebSocket。）
-2. **严禁对长轮询使用 HTTP Pipelining（Section 5.2）**：因为长轮询请求本身就要挂起几十秒，排在它后面的管线化请求会被全部堵死。
+1. **连接数限制（Section 5.1）**：HTTP/1.1 规范早期限制浏览器对同一域名最多只开 **2 条**（现代浏览器放宽到 **6 条**）并发 TCP 连接。双向 HTTP 的下行连接会长期占坑，标签页开多了会把整个网站卡死（详见下方 5.3 展开）。
+2. **严禁对长轮询使用 HTTP Pipelining（Section 5.2）**：因为长轮询请求本身就要挂起几十秒，排在它后面的管线化请求会被全部堵死（详见下方 5.4 展开）。
 3. **穿透代理规范（Section 5.3）**：强制关闭缓存（`Cache-Control: no-cache`），对流式响应尽量加 `X-Accel-Buffering: no`，并在必要时使用 **HTTPS（TLS）** 让透明 HTTP 代理无法拆包缓冲！
 4. **超时策略（Section 5.5）**：长轮询超时建议设在 **30~120 秒** 之间，并且由服务端主动返回合法的空响应（不要靠断 TCP 触发超时）。
 5. **优雅退避（Section 5.6）**：一旦发生网络错误或 5xx，客户端必须做**指数退避**再重连，绝不能 `while(true)` 疯狂死循环把代理和源站打成 DDoS。
 
-### 5.3 Section 6：安全考量
+### 5.3 展开：连接数限制（Section 5.1）是怎么把网页彻底卡死的？
+
+> **为什么浏览器要限制同一域名的并发连接数？**
+> 这是 HTTP/1.1 时代为了防止单个客户端同时开几十上百条 TCP 连接把服务器打爆而设的保护机制。早期规范（RFC 2616）建议同一域名最多 **2 条**并发连接；后来现代浏览器普遍放宽到 **6 条**。
+
+问题在于：普通网页的请求都是**短平快**的（发完 50ms 就释放连接槽位），而 Long Polling / HTTP Streaming 的下行 `GET` 会**把 TCP 连接一直占着不放**。
+
+#### 具体例子 1：早期浏览器（每域名最多 2 条连接）
+
+假设你在公司内网打开了一个网页版客服系统 `chat.example.com`：
+
+```text
+chat.example.com 的并发连接槽位（上限 = 2）
+┌──────────────────────────────────────────────┐
+│ 槽位 1: GET /poll   [长期挂起 30s，等待客服消息] │  <-- 被标签页 1 永久占死
+│ 槽位 2: GET /poll   [长期挂起 30s，等待客服消息] │  <-- 被标签页 2 永久占死
+└──────────────────────────────────────────────┘
+此时你在任意标签页点击「发送消息」或刷新头像：
+  ⏳ POST /api/send      → 无空闲槽位，排队 Pending...
+  ⏳ GET  /api/profile   → 无空闲槽位，排队 Pending...
+  ⏳ GET  /avatar.png    → 无空闲槽位，排队 Pending...
+```
+
+只要你同时开了 **2 个标签页**，这个网站连一个按钮都点不动、一张图片都加载不出来——因为两个槽位全被挂起的长轮询占满了！哪怕只开 1 个标签页，如果此时正在上传一个大文件（占槽位 2），页面上其他所有 API 请求也得排队干等。
+
+#### 具体例子 2：现代浏览器（每域名最多 6 条连接）
+
+假设你打开了某个实时看板 / 股票行情 / 大模型对话网站 `app.example.com`，页面上用 **HTTP Streaming（SSE）** 持续接收推送：
+
+```text
+app.example.com 的并发连接槽位（上限 = 6）
+┌────────────────────────────────────────────────┐
+│ 槽位 1: Tab 1 的 GET /stream  [永不关闭]         │
+│ 槽位 2: Tab 2 的 GET /stream  [永不关闭]         │
+│ 槽位 3: Tab 3 的 GET /stream  [永不关闭]         │
+│ 槽位 4: Tab 4 的 GET /stream  [永不关闭]         │
+│ 槽位 5: Tab 5 的 GET /stream  [永不关闭]         │
+│ 槽位 6: Tab 6 的 GET /stream  [永不关闭]         │
+└────────────────────────────────────────────────┘
+此时你新开 Tab 7 访问 app.example.com：
+  ⏳ GET /index.html    → 在 Chrome DevTools 里永远显示「Pending / Stalled」！
+  （整个标签页白屏转圈，直到你关掉前面 6 个标签页中的任意 1 个，才会瞬间加载出来！）
+```
+
+> **怎么解决？（从权宜之计到终极方案）**
+> 1. **域名分片（Domain Sharding）**：把推送接口拆到独立子域名（如 `stream-1.example.com`、`stream-2.example.com`），绕开「同域名」计数限制；代价是 DNS、TLS 握手和运维成本都变高了。
+> 2. **多标签页共享连接**：用浏览器的 `SharedWorker` 或 `BroadcastChannel`，让 6 个标签页只共享 **1 条**长连接，由主标签页把消息广播给其他标签页。
+> 3. **协议升级（根本解法）**：
+>    - 对「服务端 → 客户端」推送（如 SSE）：升级到 **HTTP/2**，同一域名下通常只需要 **1 条 TCP 连接**，通过多路复用（Multiplexing）可以同时跑上百条并发流，彻底告别 6 连接上限。
+>    - 对「双向实时通信」：升级到 **WebSocket（RFC 6455）**，只需 1 条真正的全双工连接即可同时收发数据。
+
+### 5.4 展开：HTTP Pipelining（Section 5.2）与队头阻塞
+
+> **生活类比：点餐窗口怎么取餐？**
+> - **普通 HTTP/1.1 Keep-Alive（无管线化）**：你点第 1 杯咖啡，**原地干等到咖啡做好拿在手里**，才开口点第 2 杯。
+> - **HTTP Pipelining（管线化）**：你站在窗口前一口气连喊 3 句：「来杯冰美式！再来份薯条！再拿包纸巾！」（**不等上一个回复，就把多个请求连续发进同一条 TCP 连接**）。
+> - **致命规则**：这个窗口没有叫号牌（**HTTP/1.1 报文里没有请求 ID**），所以店员**必须严格按照你喊单的顺序往外递东西**——先递咖啡、再递薯条、最后递纸巾。
+
+#### 对比图：正常短请求 vs 混入 Long Polling 时的惨案
+
+```text
+【场景 A：普通短请求开启 Pipelining（理想情况）】
+Client                         Server
+  │── Req1: GET /a.js ─────────►│ (立刻处理，耗时 10ms)
+  │── Req2: GET /b.css ────────►│ (立刻处理，耗时 10ms)
+  │── Req3: GET /c.png ────────►│ (立刻处理，耗时 10ms)
+  │◄─ Resp1: 200 OK (/a.js) ────│
+  │◄─ Resp2: 200 OK (/b.css) ───│ (省去了来回等待网络往返 RTT 的时间)
+  │◄─ Resp3: 200 OK (/c.png) ───│
+
+
+【场景 B：Long Polling + HTTP Pipelining（RFC 6202 严厉警告的灾难现场）】
+Client                         Server
+  │── Req1: GET /poll?after=0 ─►│ (长轮询！挂起等待新消息，需要 30s)
+  │── Req2: GET /api/user ─────►│ (1ms 就查完数据库了！但不能先发！)
+  │── Req3: GET /style.css ────►│ (1ms 就读完磁盘了！但也不能先发！)
+  │                             │
+  │   ◄── 队头阻塞（HOL Blocking）──►
+  │   因为 HTTP/1.1 没有请求 ID，服务端必须等 Req1 的响应先写完，
+  │   才能把已经准备好的 Req2 和 Req3 写进同一个 TCP 连接！
+  │                             │
+  │   ...... 白白卡死 30 秒 ......
+  │                             │
+  │◄─ Resp1: 200 OK (poll 超时) ─│ (30s 后 Req1 终于返回)
+  │◄─ Resp2: 200 OK (/api/user) ─│ (迟到了 29.999s 才发出来！)
+  │◄─ Resp3: 200 OK (/style.css)─│ (迟到了 29.999s 才发出来！)
+```
+
+除了 Long Polling 会引发极端的**队头阻塞（HOL Blocking）**之外，HTTP Pipelining 在工程上还有两个天然硬伤：
+1. **非幂等请求不能随便管线化**：如果连接中途断开，客户端不知道服务端到底执行了哪几个请求；像 `GET` 这种**幂等（重复执行结果一样）**的请求可以重试，但 `POST /pay` 这种修改状态的请求一旦重发就可能重复扣款。
+2. **老旧代理和服务器兼容极差**：很多早期代理服务器压根没按顺序转发响应，甚至直接把管线化请求拼错、串号。
+
+> **现状冷知识**：正因为上述坑太多，Chrome、Firefox、Safari 等现代浏览器**默认全部禁用了 HTTP/1.1 Pipelining**。真正实现「同一条连接上并发发请求、且谁先算完谁先回（不互相堵）」的技术，是后来的 **HTTP/2 多路复用**——它给每个请求打上了二进制的 `Stream ID`（相当于餐厅叫号牌），彻底消灭了 HTTP 应用层的队头阻塞。
+
+### 5.5 Section 6：安全考量
 - 必须防备「单用户恶意开几百条挂起的长轮询连接」耗尽服务端线程/文件描述符（DoS 攻击），需要限制单 IP / 单会话的并发挂起数。
 - 必须防范浏览器自动带 Cookie 导致的跨站请求伪造（CSRF / 校验 `Origin`）。
 
@@ -194,15 +319,19 @@ HTTP Streaming 看起来比 Long Polling 优雅得多，为什么当年没能一
 
 ### 6.2 四段式动手实操
 
-- **① 我们在做什么**：运行 `rfc6202_test.go` 中的 4 个本地实验，亲眼对比 Long Polling 的实时唤醒/优雅超时/空窗期补齐，以及 HTTP Streaming 在「直连」与「遭遇缓冲代理」下的天壤之别。
-- **② 为什么这么做**：纸上谈兵很难直观感受「空窗期」和「代理缓冲憋死流式传输」到底有多痛；用真实毫秒级时间戳打印出来，一眼就能彻底明白为什么后来必须发明 WebSocket。
+- **① 我们在做什么**：运行 [rfc6202_test.go](rfc6202_test.go) 中的 4 个纯本地测试，把前面讲的 4 个核心现象逐一跑出来看：
+  1. `TestLongPolling_RealTimePushAndTimeout`：长轮询「有消息立刻唤醒」与「没消息优雅超时」；
+  2. `TestLongPolling_GapWindowNoMessageLoss`：长轮询在「空窗期」靠 `Seq` 队列不丢消息；
+  3. `TestHTTPStreaming_DirectFlushedChunks`：直连 HTTP Streaming 推一条立刻到一条；
+  4. `TestHTTPStreaming_BufferingProxyPitfall`：同一套 HTTP Streaming 经过缓冲代理后被死死憋住。
+- **② 为什么这么做**：这两个方案虽然早已是 WebSocket 诞生前的历史过渡，但光看文字很难体会「空窗期」和「代理缓冲」到底长什么样。用纯本地 Go 测试直接打出毫秒级时间戳，一眼就能看清问题本质，理解为什么后来必须发明 WebSocket。
 - **③ 怎么操作**：在仓库根目录执行：
 
 ```bash
-go test -race -v ./websocket/rfc6202/...
+go test -race -v ./websocket/prereq/rfc6202/...
 ```
 
-- **④ 你应该看到什么 & 怎么看懂输出**：
+- **④ 你应该看到什么 & 逐个实验拆解**：
 
 ```text
 === RUN   TestLongPolling_RealTimePushAndTimeout
@@ -223,6 +352,15 @@ go test -race -v ./websocket/rfc6202/...
 PASS
 ```
 
-**重点对比最后两个测试的输出**：
-- **直连 HTTP Streaming**：`chunk-1`、`chunk-2`、`chunk-3` 每条的端到端延迟几乎为 `0s`，推一条立刻到一条；
-- **经过缓冲代理后**：`event-1` 虽然早在第 30ms 就发出了，却被代理死死憋了 **162ms**，直到上游彻底关闭连接，3 条消息才在 **同一瞬间（时间跨度 0s）** 一股脑全吐出来——这就是 RFC 6202 Section 3.2 苦口婆心警告的代理缓冲噩梦，也是 WebSocket 选择用 `101 Switching Protocols` 彻底脱离 HTTP 语义的重要历史原因！
+**逐个实验怎么看懂输出**：
+
+| 实验 | 重点看哪一列 | 说明了什么 |
+| :--- | :--- | :--- |
+| **1. `RealTimePushAndTimeout`** | `耗时=62ms` vs `耗时=151ms, timed_out=true` | 测试代码在 60ms 时发布消息，第 62ms 客户端就收到了（挂起期间一旦有货立刻返回）；第 2 次请求没人发消息，等满设定的 150ms 超时后服务端主动回 `timed_out=true`，而不是干等代理掐断报 `504`。 |
+| **2. `GapWindowNoMessageLoss`** | `耗时=1ms` + `一次取回 2 条消息` | 两次 GET 之间没有任何挂起连接，期间连续产生 `msg-2`、`msg-3`；客户端带 `?after=1` 再来拉时，服务端发现 `Seq` 队列里有未读消息，**不挂起、1ms 内立刻批量吐回**，一条没丢。 |
+| **3. `DirectFlushedChunks`** | 3 行 `端到端延迟=0s` | 服务端每隔 50ms 广播一条并 `Flush()`，客户端在**同一条未关闭的 GET 响应里**立刻逐条收到了（本机回环延迟不到 0.5ms，四舍五入显示 `0s`）。注意：这里看不到线上的 `f\r\n`，是因为 `http.Client` 已经自动剥掉了 chunked 帧头。 |
+| **4. `BufferingProxyPitfall`** | `event-1 被延迟了 162ms` + `时间跨度=0s` | 完全相同的 `StreamingBroker`，只是中间多了一层 `NewBufferingProxy`（模拟先 `io.ReadAll` 攒齐响应再转发）。最早发出的 `event-1` 被死死憋了 **162ms**，直到上游 `CloseAll()` 关闭流，3 条事件才在同一瞬间（跨度 `0s`）全吐出来——实时性彻底归零。 |
+
+> **这组测试没覆盖什么（如实说明）**：
+> - `StreamingBroker` 代码支持多客户端不同时间连入（第 4.2 节），但 `rfc6202_test.go` 当前只启动了 **1 个**客户端，没有单独写多客户端错峰连入的测试。
+> - 客户端走的是 `http.Client`，所以输出里看不到 TCP 线上的原始 `f\r\n` 和 `0\r\n\r\n` 分块字节。
