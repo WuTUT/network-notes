@@ -1,4 +1,4 @@
-# RFC 6455 WebSocket 协议栈（Lab 1 ~ Lab 5）Code Review 问题清单
+# RFC 6455 WebSocket 协议栈（Lab 1 ~ Lab 8）Code Review 问题清单
 
 ---
 
@@ -125,3 +125,64 @@ if resp.StatusCode != http.StatusSwitchingProtocols { ... }
 - 在 Go 的 `io.Reader` 契约里，返回 `io.EOF` 代表**“当前消息已完整、正常地读到结尾”**（`io.ReadAll` 收到 `io.EOF` 会返回 `err == nil`）。
 - 如果对端发完非尾片后直接关闭 TCP 连接，底层在帧边界上返回的是 `io.EOF`。协议层绝不能把它原样透传成 `io.EOF` 欺骗上层，而必须根据“尚未收到消息结束标记”的事实，**主动升级为 `io.ErrUnexpectedEOF`**。
 - **核心不变量**：流式 Reader **只有**在确认收到消息结束标记且缓冲已读空时，才能返回 `io.EOF`；其他任何中途断流或对端关闭错误，都必须作为非正常错误向上传递。
+
+---
+
+## 六、Lab 8（[`lab08_perf`](lab08_perf)：逃逸分析、`gcflags="-m"` 过滤与零分配帧编解码）
+
+### 1. 总结：Lab 1 `Framer` vs Lab 8 `PooledFramer`
+
+| 维度 | Lab 1 `Framer` | Lab 8 `PooledFramer` |
+| :--- | :--- | :--- |
+| **帧头 / `maskKey` 缓冲** | 局部数组（`hdf`/`payload1`/`maskKey`/`hdr`）→ 每次传给接口都逃逸到堆 | 结构体字段 `readBuf [14]byte` → **0 逃逸** |
+| **大/中帧写入路径** | `make` 临时切片 + `net.Buffers.WriteTo`（额外拖 `hdr`/`bufs` 逃逸） | `sync.Pool` 借出 `*[]byte` 拼单块缓冲 + 单次 `Write` → **0 allocs** |
+| **掩码运算** | 逐字节 `MaskBytes`（~3.9–4.1 GB/s） | 64-bit 字长批处理 `MaskBytesFast`（~9.5–10.9 GB/s，实测 **~2.5–2.7×**） |
+| **读载荷缓冲** | 每帧 `make([]byte, payloadLen)` | `ReadFrameInto(dst)` 复用调用方 `dst` → **0 allocs** |
+| **实测 `Write576B` 基准** | `341.3 ns/op`、`1.69 GB/s`、`668 B/op`、**`5 allocs/op`** | **`65.30 ns/op`（快 5.2×）**、`8.82 GB/s`、**`0 B/op`、`0 allocs/op`** |
+
+> **两个最值钱的微优化坑点**：
+> 1. `MaskBytesFast` 不要用 `bytes.Repeat(key[:], 2)` 拼 8 字节 key（会触发 `8 B/op, 1 allocs/op`），直接用 `k32 := binary.NativeEndian.Uint32(key[:]); key64 := uint64(k32) | uint64(k32)<<32`。
+> 2. `sync.Pool` 存切片缓冲时必须存 **指针 `*[]byte`** 而非 `[]byte` 值，否则 `Put(buf)` 装箱接口会白白多出 `1 alloc/op`。
+
+---
+
+### 2. 如何解读 `go build -gcflags="-m"` 输出
+
+`go build -gcflags="-m" ./websocket/lab01_framing` 输出的是 Go 编译器的**内联（inlining）+ 逃逸分析（escape analysis）**报告。直接按 **4 类**看：
+
+| 输出特征 | 含义 | 处理态度 |
+| :--- | :--- | :--- |
+| `can inline X` / `inlining call to X` | 函数够短，已展开到调用点，省掉调用开销 | 好消息，排坑时可忽略 |
+| `X does not escape` | 变量/参数没漏出函数，留在栈上 | 好消息，零 GC 压力 |
+| `moved to heap: X` / `X escapes to heap` | 原本在栈上的变量被挪到堆上（产生堆分配与 GC 压力） | **核心关注点！** 只盯热点函数 |
+| `leaking param: r` / `leaking param content: f` | 参数本身或其内部字段被存进返回值或传给未知接口，可能拉长调用方变量寿命 | 构造函数（如 `NewFramer`）属正常；热点方法需留意 |
+
+以 [`lab01_framing/framer.go`](lab01_framing/framer.go) 的真实逃逸为例：
+
+- **正常逃逸（无需优化）**：`&Framer{...} escapes to heap`（构造函数返回指针，每连接只建 1 次）、`uint8(op) escapes to heap`（调试 `fmt.Sprintf` 装箱）。
+- **高频热路径逃逸（Lab 8 重点消灭）**：
+  - `hdf`、`payload1`、`maskKey`（`[2]byte` / `[8]byte` / `[4]byte`）：取了局部数组的切片传给 `io.Reader.Read`，接口底层实现编译期未知，编译器保守挪到堆上。
+  - `hdr`（`[14]byte`）和 `bufs`（`net.Buffers`）：`hdr[:hdrLen]` 塞进 `net.Buffers` 后调用 `bufs.WriteTo(f.w)`，其内部会调用 `io.Writer` 接口方法，导致 `hdr` 与 `bufs` 一起逃逸到堆上。
+  - `make([]byte, payloadLen)`：长度是运行期变量，栈上放不下，且 `ReadFrame` 需将其返回给调用方。
+
+---
+
+### 3. 如何快速过滤想要的逃逸分析输出
+
+`-gcflags="-m"` 默认输出很多内联噪声，且编译器诊断信息打印在 **`stderr`**，过滤前要记得用 `2>&1` 合并输出流：
+
+```bash
+# 1. 只看逃逸到堆的变量（过滤掉所有 can inline / inlining 噪声）
+go build -gcflags="-m" ./websocket/lab01_framing 2>&1 | grep -E "escapes to heap|moved to heap"
+
+# 2. 只看指定文件里的逃逸
+go build -gcflags="-m" ./websocket/lab01_framing 2>&1 | grep "framer.go" | grep -E "escapes|moved to heap"
+
+# 3. 追查“为什么”逃逸（-m=2 会打印更详细的逃逸链路和原因）
+go build -gcflags="-m=2" ./websocket/lab01_framing 2>&1 | grep -A 3 "moved to heap: hdr"
+
+# 4. 忽略已确认的正常文件/测试，确认热点包热路径 0 逃逸（配合 benchmem 双重验证）
+go test -bench=BenchmarkFramer -benchmem ./websocket/lab08_perf
+```
+
+**排坑标准流程**：先用 `-benchmem` 发现异常的 `B/op` / `allocs/op` → 再用 `-gcflags="-m" ... 2>&1 | grep -E "escapes to heap|moved to heap"` 定位到具体行 → 不懂原因时升级到 `-m=2` 看完整逃逸链。
