@@ -158,9 +158,29 @@ go test -race -v ./websocket/lab06_compression/...
 
 ## 八、工程权衡与主流生产库对照
 
-- **为什么很多高并发网关（如代理隧道、音视频网关）明确关闭 `permessage-deflate`？**
-  1. 代理隧道内部承载的本身就是 TLS/AEAD 加密流量（高熵随机字节），压缩不仅压不小，反而多花 100% CPU；
-  2. 开启 Context Takeover 时，每个 `flate.Writer` 要常驻 **几百 KB** 内部哈希表与窗口内存，10 万并发连接光压缩状态就会吃掉几十 GB 内存！因此 `gorilla/websocket` 和 `coder/websocket` 普遍推荐开启 `no_context_takeover` 并用 `sync.Pool` 复用 `flate.Writer`（用 `Reset()` 复用）。
+### 8.1 能不能压小，只看 WebSocket `payload` 本身有没有冗余
+
+`permessage-deflate` 只作用于 WebSocket 帧的 payload。只要 payload 本身是高熵随机字节（已加密的密文、已编码的音视频帧），DEFLATE 就几乎压不小，甚至可能因块头开销略微变大，纯白烧 CPU。
+
+尤其要注意区分 **“WS 跑在 TLS 上”** 和 **“TLS/AEAD 塞进 WS payload”**：
+
+| 场景 | 协议栈层次 | WS payload 里是什么 | `permessage-deflate` 效果 |
+| :--- | :--- | :--- | :--- |
+| **普通 `wss://` 业务**<br>（WS 跑在 TLS 上） | `TCP → TLS → WS → 明文 JSON` | 明文 JSON / 文本 | **能压小**（压缩发生在 TLS 加密**之前**；仅需注意上文 §4 的 CRIME 侧信道风险） |
+| **WS 代理隧道**<br>（加密流量塞进 WS payload） | `TCP → (外层 TLS) → WS → 内层 TLS / AEAD 密文` | 加密后的高熵随机字节 | **压不动**，白烧 CPU，应关闭 |
+| **音视频网关**<br>（Opus / AAC / H.264 等媒体帧） | `TCP → (TLS) → WS → 编码后媒体帧` | 已经做过有损/熵压缩的高熵码流 | **压不动**，增加 CPU 与端到端延迟 |
+
+### 8.2 混合传输怎么办？（JSON 控制指令与 Opus 共用同一条 WS）
+
+RFC 7692 叫 **`permessage`-deflate** 而不是 `perconnection`-deflate：压缩标志 **`RSV1` 是按消息打在首帧上的**，握手协商成功后完全允许发端按消息决定压不压。在控制指令 + Opus 混传的常见场景里，通常有三种权衡：
+
+1. **按消息分流（最精准）**：`OpText`（大段 JSON 控制指令、转录文本、SDP 等）超过阈值时置 `RSV1=1` 压缩；`OpBinary`（Opus 音频帧）始终置 `RSV1=0` 原样直发（如 `gorilla/websocket` 的 `EnableWriteCompression(bool)`，或 `coder/websocket` 的按阈值压缩）。
+2. **控制指令都很小时，直接全局关闭**：几十字节的短 JSON 压下来省不了多少带宽，若对端不支持 `no_context_takeover`，只要握手开了压缩，哪怕 99% 的帧是不压的 Opus，连接仍要白占滑动窗口内存。
+3. **强开 `no_context_takeover` + `sync.Pool` 复用 + 按消息开关**：空闲连接不常驻压缩状态，仅在压缩大 `OpText` 消息时从池中借出 `flate.Writer`、用完 `Reset()` 归还；发 Opus 时完全不碰池子。
+
+### 8.3 Context Takeover 的内存账单
+
+开启 Context Takeover 时，每个 `flate.Writer` 要常驻 **几百 KB** 内部哈希表与窗口内存，10 万并发连接光压缩状态就会吃掉几十 GB 内存！因此 `gorilla/websocket` 和 `coder/websocket` 普遍推荐开启 `no_context_takeover` 并用 `sync.Pool` 复用 `flate.Writer`（用 `Reset()` 复用）。
 
 ---
 
