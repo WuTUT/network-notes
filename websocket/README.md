@@ -1,7 +1,7 @@
 # 实时 Web 通信与 WebSocket 专题
 
 > **专题定位**：从计算机网络第一性原理出发，先通过**前置学习与演进演示**（第一性原理、RFC 阅读法、RFC 6202 长轮询/流式传输、WHATWG SSE 大模型流式输出）彻底建立直觉，再进入 **8 个由底向上的 RFC 6455 / 7692 WebSocket 编程 Lab（Lab 1 ~ Lab 8）**，从核心协议栈一路深入流式零拷贝、压缩扩展与防炸弹、多房间广播网关与字长/池化性能压榨。  
-> 返回仓库总览：[计算机网络动手笔记](../README.md) · Lab 1~5 复盘：[Code Review 问题清单](CODE_REVIEW.md)
+> 返回仓库总览：[计算机网络动手笔记](../README.md) · Lab 1~8 复盘：[Code Review 问题清单](CODE_REVIEW.md)
 
 ---
 
@@ -32,9 +32,9 @@
 | Lab | 目录 | 核心内容与包含文件 | 状态 |
 | :--- | :--- | :--- | :--- |
 | **Lab 5** | [`lab05_streaming/`](lab05_streaming/README.md) | **流式零拷贝 API 与 Fail-Fast UTF-8 DFA**：`NextWriter`（固定缓冲自动分片）、`NextReader`（流式消费 + 插队控制帧）与 Bjoern Hoehrmann UTF-8 DFA 实时首错拦截（含 [`HANDSON.md`](lab05_streaming/HANDSON.md)） | **✅ 已完成** |
-| **Lab 6** | [`lab06_compression/`](lab06_compression/README.md) | **RFC 7692 压缩扩展（`permessage-deflate`）**：握手扩展参数解析与协商、Raw DEFLATE + 剥离/补回 `0x00 0x00 0xFF 0xFF`、`RSV1` 控制帧禁压与 Zip Bomb 解压炸弹防御（含 [`HANDSON.md`](lab06_compression/HANDSON.md)） | **📝 实验就绪** |
-| **Lab 7** | [`lab07_hub/`](lab07_hub/README.md) | **多房间发布-订阅广播网关、抗惊群重连与优雅停服**：`Hub`（锁外扇出、慢消费者自动摘除、空房间清理、Drain 批量 `1001`）与 `Backoff`（指数退避 + Jitter 削峰）（含 [`HANDSON.md`](lab07_hub/HANDSON.md)） | **📝 实验就绪** |
-| **Lab 8** | [`lab08_perf/`](lab08_perf/README.md) | **高性能压榨与 Benchmark 实战**：64-bit SWAR 字长 XOR 掩码（`MaskBytesFast`）、`sync.Pool` 指针复用与 `ReadFrameInto` 热路径 `0 allocs/op` 及 A/B 基准对比（含 [`HANDSON.md`](lab08_perf/HANDSON.md)） | **📝 实验就绪** |
+| **Lab 6** | [`lab06_compression/`](lab06_compression/README.md) | **RFC 7692 压缩扩展（`permessage-deflate`）**：握手扩展参数解析与协商、Raw DEFLATE + 剥离/补回 `0x00 0x00 0xFF 0xFF`、`RSV1` 控制帧禁压与 Zip Bomb 解压炸弹防御（含 [`HANDSON.md`](lab06_compression/HANDSON.md)） | **✅ 已完成** |
+| **Lab 7** | [`lab07_hub/`](lab07_hub/README.md) | **多房间发布-订阅广播网关、抗惊群重连与优雅停服**：`Hub`（锁外扇出、慢消费者自动摘除、空房间清理、Drain 批量 `1001`）与 `Backoff`（指数退避 + Jitter 削峰）（含 [`HANDSON.md`](lab07_hub/HANDSON.md)） | **✅ 已完成** |
+| **Lab 8** | [`lab08_perf/`](lab08_perf/README.md) | **高性能压榨与 Benchmark 实战**：64-bit SWAR 字长 XOR 掩码（`MaskBytesFast`）、`sync.Pool` 指针复用与 `ReadFrameInto` 热路径 `0 allocs/op` 及 A/B 基准对比（含 [`HANDSON.md`](lab08_perf/HANDSON.md)） | **✅ 已完成** |
 
 ---
 

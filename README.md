@@ -11,7 +11,7 @@
 | :--- | :--- | :--- | :--- |
 | [**`netstack/`**](netstack/README.md) | **Linux 网络系统编程与 L3-L7 流量网关** | Mixed Port（RFC 1928 SOCKS5 / HTTP CONNECT）、规则路由与并发探活、AEAD 分帧与多路复用、TLS 协议复用与 Fallback、本地 DNS/Fake-IP 与 TLS SNI 无损解析、Linux TUN 虚拟网卡与 `SO_MARK` 策略路由 | **✅ 已完成** |
 | [**`crypto/`**](crypto/README.md) | **应用密码学微型实战** | DES、ECB/CBC/CTR、AES-128、SHA-256 与长度扩展攻击、HMAC/AEAD 比特翻转攻击、DH/HKDF、RSA、ECC/X25519、X.509 信任链与 Mini-TLS 1.3 | **✅ 已完成** |
-| [**`websocket/`**](websocket/README.md) | **实时 Web 通信与 WebSocket** | 前置学习（第一性原理、RFC 阅读法、RFC 6202、WHATWG SSE）+ RFC 6455/7692 协议栈与进阶实验（Lab 1~5 已完成，Lab 6~8 就绪） | **🚧 进行中 (5/8)** |
+| [**`websocket/`**](websocket/README.md) | **实时 Web 通信与 WebSocket** | 前置学习（第一性原理、RFC 阅读法、RFC 6202、WHATWG SSE）+ RFC 6455/7692 协议栈、广播网关与零分配性能压榨（Lab 1~8） | **✅ 已完成** |
 
 ---
 
@@ -48,9 +48,9 @@
 │   ├── step06_rsa/             # Step 6: RSA 加解密、签名与延展性攻击
 │   ├── step07_ecc/             # Step 7: 椭圆曲线、X25519 与 ECDSA Nonce 复用陷阱
 │   └── step08_minitls/         # Step 8: X.509 信任链与 Mini-TLS 1.3 握手
-└── websocket/                  # [核心已完成 / 进阶就绪] 实时 Web 通信与 WebSocket 专题（前置学习 + Lab 1~8）
+└── websocket/                  # [已完成] 实时 Web 通信与 WebSocket 专题（前置学习 + Lab 1~8）
     ├── README.md               # WebSocket 专题总览
-    ├── CODE_REVIEW.md          # Lab 1 ~ Lab 5 代码 Review 问题清单
+    ├── CODE_REVIEW.md          # Lab 1 ~ Lab 8 代码 Review 与逃逸分析复盘
     ├── prereq/                 # 前置学习项（第一性原理、RFC 阅读法、RFC 6202、WHATWG SSE）
     ├── lab01_framing/          # Lab 1: RFC 6455 二进制帧编解码、掩码与线格式合规
     ├── lab02_handshake/        # Lab 2: HTTP/1.1 Upgrade 握手、CSWSH 防护与无损 Hijack
